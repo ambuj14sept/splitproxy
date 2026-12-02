@@ -4,15 +4,17 @@ Tests for splitproxy bug fixes.
 
 Verifies:
   Bug 2 - Idle relay timeout (zombie reaping)
-  Bug 1 - Sibling reader EOF + wait_closed (FD leak fix)
+  Bug 1 - Relay teardown when one side ends + wait_closed (FD leak fix)
   Gap 1 - getaddrinfo timeout/fallback (thread pool starvation fix)
   Bug 3 - DNS cache prune (memory leak fix)
   Bug 4 - Refresher self-heal (fire-and-forget fix)
+  Bug 5 - Open-file limit raised; interfaces kept when ifconfig cannot run
 
 No external dependencies — uses only stdlib (unittest + asyncio).
 """
 import asyncio
 import os
+import resource
 import socket
 import sys
 import time
@@ -20,7 +22,7 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from splitproxy import Config, Proxy, Resolver, DNSError, VPN, DIRECT
+from splitproxy import Config, NetState, Proxy, Resolver, DNSError, VPN, DIRECT, raise_fd_limit
 
 
 # --------------------------------------------------------------------------- helpers
@@ -93,6 +95,29 @@ class TestRelayIdleTimeout(unittest.TestCase):
                 await close_streams(bw, sw)
         asyncio.run(run())
 
+    def test_one_way_stream_outlives_idle_timeout(self):
+        """A download where only the server talks is not idle: it must keep
+        flowing past relay_idle_timeout, and still be reaped once it stops."""
+        async def run():
+            cfg = make_cfg(relay_idle_timeout=0.4)
+            proxy = Proxy(cfg)
+            r1, w1, r2, w2, br, bw, sr, sw = await make_relay_ends()
+            try:
+                relay_task = asyncio.create_task(proxy.relay(r1, w1, r2, w2))
+
+                for _ in range(6):  # 0.9s of server data, browser silent throughout
+                    sw.write(b"x")
+                    await sw.drain()
+                    await asyncio.sleep(0.15)
+
+                self.assertFalse(relay_task.done(), "relay was cut while the server was still sending")
+                data = await asyncio.wait_for(br.readexactly(6), 2)
+                self.assertEqual(data, b"xxxxxx")
+                await asyncio.wait_for(relay_task, 3)  # now idle in both directions
+            finally:
+                await close_streams(bw, sw)
+        asyncio.run(run())
+
     def test_relay_does_not_hang_forever(self):
         """Without the idle timeout fix, this test would hit the 5s test timeout
         instead of completing at ~0.3s."""
@@ -111,38 +136,73 @@ class TestRelayIdleTimeout(unittest.TestCase):
 
 # --------------------------------------------------------------------------- Bug 1: sibling EOF + wait_closed
 
-class TestSiblingReaderEOF(unittest.TestCase):
-    """Bug 1: When one _pipe finishes, the sibling reader should get EOF so the
-    other _pipe unblocks immediately instead of waiting for idle timeout."""
+class TestRelayTeardown(unittest.TestCase):
+    """Bug 1: When one direction finishes, the relay must free both sockets
+    after a short grace instead of waiting for the idle timeout."""
 
-    def test_sibling_gets_eof_quickly(self):
-        """Browser sends data then closes write side. The server-side reader
-        should get EOF via feed_eof() within ~0.2s, not wait for the 10s idle timeout."""
+    def test_relay_ends_soon_after_one_side_closes(self):
+        """Browser sends data then closes its write side; the server never
+        closes. The relay should end after the grace, not the 10s idle timeout."""
         async def run():
-            cfg = make_cfg(relay_idle_timeout=10)  # long — so we know EOF is from sibling
+            cfg = make_cfg(relay_idle_timeout=10)  # long — so we know the grace ended it
             proxy = Proxy(cfg)
             r1, w1, r2, w2, br, bw, sr, sw = await make_relay_ends()
             try:
-                relay_task = asyncio.create_task(proxy.relay(r1, w1, r2, w2))
+                with patch("splitproxy.HALF_CLOSE_GRACE", 0.2):
+                    relay_task = asyncio.create_task(proxy.relay(r1, w1, r2, w2))
 
-                # Browser sends some data then EOF
-                bw.write(b"hello")
-                await bw.drain()
-                await asyncio.sleep(0.1)
-                bw.write_eof()
+                    # Browser sends some data then EOF
+                    bw.write(b"hello")
+                    await bw.drain()
+                    await asyncio.sleep(0.1)
+                    bw.write_eof()
 
-                start = time.monotonic()
-                await asyncio.wait_for(relay_task, 3)
-                elapsed = time.monotonic() - start
+                    start = time.monotonic()
+                    await asyncio.wait_for(relay_task, 3)
+                    elapsed = time.monotonic() - start
                 self.assertLess(elapsed, 2.0,
-                                f"relay took {elapsed:.1f}s — sibling feed_eof not working (expected <0.5s)")
+                                f"relay took {elapsed:.1f}s — teardown after EOF not working (expected <0.5s)")
             finally:
                 await close_streams(bw, sw)
         asyncio.run(run())
 
     def test_data_flows_through_relay(self):
         """Verify data actually flows through the relay in both directions before
-        the sibling EOF kicks in."""
+        the teardown kicks in."""
+        async def run():
+            cfg = make_cfg(relay_idle_timeout=5)
+            proxy = Proxy(cfg)
+            r1, w1, r2, w2, br, bw, sr, sw = await make_relay_ends()
+            try:
+                with patch("splitproxy.HALF_CLOSE_GRACE", 0.2):
+                    relay_task = asyncio.create_task(proxy.relay(r1, w1, r2, w2))
+
+                    # Browser -> server
+                    bw.write(b"ping")
+                    await bw.drain()
+
+                    # Server should receive "ping"
+                    data = await asyncio.wait_for(sr.read(4), 2)
+                    self.assertEqual(data, b"ping", "data should flow browser -> server")
+
+                    # Server -> browser
+                    sw.write(b"pong")
+                    await sw.drain()
+
+                    # Browser should receive "pong"
+                    data = await asyncio.wait_for(br.read(4), 2)
+                    self.assertEqual(data, b"pong", "data should flow server -> browser")
+
+                    # Close browser write side -> relay should end after the grace
+                    bw.write_eof()
+                    await asyncio.wait_for(relay_task, 3)
+            finally:
+                await close_streams(bw, sw)
+        asyncio.run(run())
+
+    def test_reply_arrives_after_browser_half_closes(self):
+        """Browser sends a request and closes its write side; a reply the
+        server sends afterwards must still reach the browser."""
         async def run():
             cfg = make_cfg(relay_idle_timeout=5)
             proxy = Proxy(cfg)
@@ -150,25 +210,43 @@ class TestSiblingReaderEOF(unittest.TestCase):
             try:
                 relay_task = asyncio.create_task(proxy.relay(r1, w1, r2, w2))
 
-                # Browser -> server
-                bw.write(b"ping")
-                await bw.drain()
-
-                # Server should receive "ping"
-                data = await asyncio.wait_for(sr.read(4), 2)
-                self.assertEqual(data, b"ping", "data should flow browser -> server")
-
-                # Server -> browser
-                sw.write(b"pong")
-                await sw.drain()
-
-                # Browser should receive "pong"
-                data = await asyncio.wait_for(br.read(4), 2)
-                self.assertEqual(data, b"pong", "data should flow server -> browser")
-
-                # Close browser write side -> relay should end via sibling EOF
+                bw.write(b"request")
                 bw.write_eof()
+                self.assertEqual(await asyncio.wait_for(sr.read(), 2), b"request")
+
+                await asyncio.sleep(0.2)
+                sw.write(b"response")
+                await sw.drain()
+                sw.close()
+
+                self.assertEqual(await asyncio.wait_for(br.read(), 2), b"response")
                 await asyncio.wait_for(relay_task, 3)
+            finally:
+                await close_streams(bw, sw)
+        asyncio.run(run())
+
+    def test_late_data_after_server_close_does_not_crash_transport(self):
+        """Server drops, then the browser sends more. asyncio must not hit
+        'feed_data after feed_eof', which aborted connections before."""
+        async def run():
+            cfg = make_cfg(relay_idle_timeout=5)
+            proxy = Proxy(cfg)
+            r1, w1, r2, w2, br, bw, sr, sw = await make_relay_ends()
+            loop_errors = []
+            asyncio.get_running_loop().set_exception_handler(lambda _, ctx: loop_errors.append(ctx))
+            try:
+                with patch("splitproxy.HALF_CLOSE_GRACE", 0.3):
+                    relay_task = asyncio.create_task(proxy.relay(r1, w1, r2, w2))
+
+                    sw.close()
+                    self.assertEqual(await asyncio.wait_for(br.read(), 2), b"")
+                    bw.write(b"late")
+                    await bw.drain()
+
+                    await asyncio.wait_for(relay_task, 3)
+                    await asyncio.sleep(0.1)
+                crashes = [c for c in loop_errors if isinstance(c.get("exception"), AssertionError)]
+                self.assertEqual(crashes, [])
             finally:
                 await close_streams(bw, sw)
         asyncio.run(run())
@@ -277,6 +355,59 @@ class TestDNSGetaddrinfoFallback(unittest.TestCase):
             finally:
                 loop.getaddrinfo = original
         asyncio.run(run())
+
+
+# --------------------------------------------------------------------------- DNS stall + DIRECT_DNS=auto
+
+SCUTIL_VPN_DEFAULT = "resolver #1\n  nameserver[0] : 10.0.0.53\n"
+SCUTIL_WIFI_SCOPED = "resolver #1\n  nameserver[0] : 192.168.1.1\n  if_index : 15 (en0)\n"
+
+
+class TestDNSStall(unittest.TestCase):
+    """Silent DNS servers used to cost 12s (2 tries x 3s x 2 servers) before the fallback."""
+
+    def test_silent_servers_are_asked_once_then_system_resolver_answers(self):
+        async def run():
+            state = MagicMock()
+            state.for_route.return_value = ("en0", 5, ["1.1.1.1", "8.8.8.8"])
+            resolver = Resolver(state)
+            asked = []
+
+            async def no_reply(host, server, ifindex):
+                asked.append(server)
+                raise asyncio.TimeoutError()
+
+            async def system_resolver(host, *a, **kw):
+                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))]
+
+            with patch("splitproxy.udp_query", no_reply), \
+                 patch.object(asyncio.get_running_loop(), "getaddrinfo", system_resolver):
+                ips = await resolver.resolve("example.com", DIRECT)
+
+            self.assertEqual(asked, ["1.1.1.1", "8.8.8.8"])
+            self.assertEqual(ips, ["93.184.216.34"])
+        asyncio.run(run())
+
+
+class TestDirectDNSAuto(unittest.TestCase):
+    """DIRECT_DNS=auto: use the DNS servers the Wi-Fi handed out, never the VPN's."""
+
+    def _direct_dns_after_refresh(self, scutil_output):
+        with patch.dict(os.environ, {"DIRECT_DNS": "auto"}):
+            state = NetState(Config())
+        wifi = {"en0": {"flags": {"UP", "RUNNING"}, "inet": ["192.168.1.5"]}}
+        with patch("splitproxy.list_ifaces", return_value=wifi), \
+             patch("splitproxy.default_route_iface", return_value="en0"), \
+             patch("splitproxy.socket.if_nametoindex", return_value=15), \
+             patch("splitproxy._run", return_value=scutil_output):
+            state.refresh()
+        return state.direct_dns
+
+    def test_uses_the_wifi_dns_server(self):
+        self.assertEqual(self._direct_dns_after_refresh(SCUTIL_VPN_DEFAULT + SCUTIL_WIFI_SCOPED), ["192.168.1.1"])
+
+    def test_falls_back_to_public_dns_not_the_system_default(self):
+        self.assertEqual(self._direct_dns_after_refresh(SCUTIL_VPN_DEFAULT), ["1.1.1.1", "8.8.8.8"])
 
 
 # --------------------------------------------------------------------------- Bug 3: DNS cache prune
@@ -426,6 +557,39 @@ class TestRefresherSelfHeal(unittest.TestCase):
             except asyncio.CancelledError:
                 pass
         asyncio.run(run())
+
+
+# --------------------------------------------------------------------------- Bug 5: open-file limit
+
+class TestOpenFileLimit(unittest.TestCase):
+    """Bug 5: launchd's 256 open-file limit starved the proxy of sockets."""
+
+    def test_soft_limit_raised_when_below_target(self):
+        with patch("splitproxy.resource.getrlimit", return_value=(256, resource.RLIM_INFINITY)), \
+             patch("splitproxy.resource.setrlimit") as setrlimit:
+            raise_fd_limit()
+        setrlimit.assert_called_once_with(resource.RLIMIT_NOFILE, (10240, resource.RLIM_INFINITY))
+
+    def test_limit_never_set_above_hard_limit(self):
+        with patch("splitproxy.resource.getrlimit", return_value=(256, 4096)), \
+             patch("splitproxy.resource.setrlimit") as setrlimit:
+            raise_fd_limit()
+        setrlimit.assert_called_once_with(resource.RLIMIT_NOFILE, (4096, 4096))
+
+    def test_limit_left_alone_when_already_high(self):
+        with patch("splitproxy.resource.getrlimit", return_value=(65536, resource.RLIM_INFINITY)), \
+             patch("splitproxy.resource.setrlimit") as setrlimit:
+            raise_fd_limit()
+        setrlimit.assert_not_called()
+
+    def test_refresh_keeps_interfaces_when_ifconfig_returns_nothing(self):
+        """Out of descriptors, ifconfig cannot run; the proxy must not conclude
+        that Wi-Fi and the VPN are gone and start dialling unbound."""
+        state = NetState(make_cfg())
+        state.direct_if, state.direct_idx = "en0", 5
+        with patch("splitproxy.list_ifaces", return_value={}):
+            state.refresh()
+        self.assertEqual((state.direct_if, state.direct_idx), ("en0", 5))
 
 
 # --------------------------------------------------------------------------- config

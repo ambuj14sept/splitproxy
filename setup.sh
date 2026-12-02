@@ -61,7 +61,7 @@ case "${1:-}" in
 
     step "3/5 Wait for the proxy to come up"
     for i in $(seq 1 20); do proxy_up && break; sleep 0.5; done
-    proxy_up || fail "proxy did not start; see $LOG and: launchctl print gui/\$(id -u)/$LABEL"
+    proxy_up || fail "proxy did not start; see $RUNTIME/logs/launchd.log and: launchctl print gui/\$(id -u)/$LABEL"
     ok "listening on $HTTP_LISTEN"
 
     step "4/5 Point the Mac's system proxy at it"

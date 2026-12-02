@@ -17,9 +17,11 @@ import asyncio
 import ipaddress
 import json
 import logging
+import logging.handlers
 import os
 import random
 import re
+import resource
 import socket
 import struct
 import subprocess
@@ -32,11 +34,28 @@ IPV6_BOUND_IF = 125   # darwin: <netinet6/in6.h>
 VPN = "vpn"
 DIRECT = "direct"
 
+FD_LIMIT = 10240          # darwin: OPEN_MAX, the most setrlimit accepts
+HALF_CLOSE_GRACE = 10.0   # seconds one direction may keep flowing after the other ended
+DNS_TIMEOUT = 1.0         # seconds per DNS server; after the last one the system resolver takes over
+PUBLIC_DNS = ["1.1.1.1", "8.8.8.8"]
+
 log = logging.getLogger("splitproxy")
 
 
 def errstr(e):
     return f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
+
+
+def raise_fd_limit():
+    """launchd starts jobs with a soft limit of 256 open files; every relay needs two."""
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    target = FD_LIMIT if hard == resource.RLIM_INFINITY else min(FD_LIMIT, hard)
+    if soft >= target:
+        return
+    try:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))
+    except (ValueError, OSError) as e:
+        log.warning("could not raise the open-file limit above %d: %s", soft, errstr(e))
 
 
 # --------------------------------------------------------------------------- config
@@ -113,7 +132,7 @@ class Config:
         self.vpn_iface = env("VPN_IFACE", "auto")
         self.direct_iface = env("DIRECT_IFACE", "auto")
         self.vpn_dns = env_list("VPN_DNS")          # empty => auto-detect
-        self.direct_dns = env_list("DIRECT_DNS") or ["1.1.1.1", "8.8.8.8"]
+        self.direct_dns = env_list("DIRECT_DNS") or PUBLIC_DNS   # ["auto"] => the servers the Wi-Fi handed out
         self.vpn_rules = [Rule(r) for r in env_list("VPN_HOSTS")]
         self.direct_rules = [Rule(r) for r in env_list("DIRECT_HOSTS")]
         dr = env("DEFAULT_ROUTE", DIRECT).lower()
@@ -196,8 +215,8 @@ def detect_direct_iface(cfg, ifaces, default_if):
     return sorted(cands)[0] if cands else None
 
 
-def detect_vpn_dns(vpn_ifindex):
-    """Pick the DNS servers GlobalProtect pushed, from `scutil --dns`."""
+def detect_dns(ifindex, or_system_default=True):
+    """DNS servers `scutil --dns` lists for an interface: what GlobalProtect or the Wi-Fi handed out."""
     blocks = []
     cur = None
     for line in _run(["scutil", "--dns"]).splitlines():
@@ -222,10 +241,12 @@ def detect_vpn_dns(vpn_ifindex):
     def v4(ns):
         return [n for n in ns if re.match(r"^\d+\.\d+\.\d+\.\d+$", n)]
 
-    if vpn_ifindex is not None:
+    if ifindex is not None:
         for b in blocks:
-            if b["if_index"] == vpn_ifindex and v4(b["ns"]):
+            if b["if_index"] == ifindex and v4(b["ns"]):
                 return v4(b["ns"])
+    if not or_system_default:  # with GlobalProtect up, the default is reached through the tunnel
+        return []
     for b in blocks:  # resolver #1 of the main section: what the system uses by default
         if b["domain"] is None and v4(b["ns"]):
             return v4(b["ns"])
@@ -240,11 +261,14 @@ class NetState:
         self.direct_if = None
         self.direct_idx = None
         self.vpn_dns = []
-        self.direct_dns = cfg.direct_dns
+        self.auto_direct_dns = cfg.direct_dns == ["auto"]
+        self.direct_dns = PUBLIC_DNS if self.auto_direct_dns else cfg.direct_dns
         self.updated = 0.0
 
     def refresh(self):
         ifaces = list_ifaces()
+        if not ifaces:  # ifconfig could not run (lo0 is always listed); keep the last known state
+            return
         default_if = default_route_iface()
         vpn_if = detect_vpn_iface(self.cfg, ifaces, default_if)
         direct_if = detect_direct_iface(self.cfg, ifaces, default_if)
@@ -256,12 +280,15 @@ class NetState:
                 return None
 
         vpn_idx, direct_idx = idx(vpn_if), idx(direct_if)
-        vpn_dns = self.cfg.vpn_dns or detect_vpn_dns(vpn_idx)
+        vpn_dns = self.cfg.vpn_dns or detect_dns(vpn_idx)
+        direct_dns = self.direct_dns
+        if self.auto_direct_dns:
+            direct_dns = detect_dns(direct_idx, or_system_default=False) or PUBLIC_DNS
 
-        changed = (vpn_if, direct_if, vpn_dns) != (self.vpn_if, self.direct_if, self.vpn_dns)
+        changed = (vpn_if, direct_if, vpn_dns, direct_dns) != (self.vpn_if, self.direct_if, self.vpn_dns, self.direct_dns)
         self.vpn_if, self.vpn_idx = vpn_if, vpn_idx
         self.direct_if, self.direct_idx = direct_if, direct_idx
-        self.vpn_dns = vpn_dns
+        self.vpn_dns, self.direct_dns = vpn_dns, direct_dns
         self.updated = time.time()
         if changed:
             log.info(
@@ -358,7 +385,7 @@ def _parse_a(data, qid):
     return ips, (ttl if ttl is not None else 60)
 
 
-async def udp_query(name, server, ifindex, timeout=3.0):
+async def udp_query(name, server, ifindex, timeout=DNS_TIMEOUT):
     loop = asyncio.get_running_loop()
     host, _, port = server.partition(":")
     port = int(port or 53)
@@ -405,14 +432,13 @@ class Resolver:
 
         ifname, ifindex, servers = self.state.for_route(route)
         last_err = None
-        for server in servers:
-            for _ in range(2):
-                try:
-                    ips, ttl = await udp_query(host, server, ifindex)
-                    self.cache[key] = (ips, time.time() + max(30, min(ttl, 600)))
-                    return ips
-                except (DNSError, OSError, asyncio.TimeoutError) as e:
-                    last_err = e
+        for server in servers:  # one try each: a retry only delays the system resolver
+            try:
+                ips, ttl = await udp_query(host, server, ifindex)
+                self.cache[key] = (ips, time.time() + max(30, min(ttl, 600)))
+                return ips
+            except (DNSError, OSError, asyncio.TimeoutError) as e:
+                last_err = e
         # Fall back to the system resolver (follows GlobalProtect's DNS config).
         if servers:
             log.warning("dns %s via %s(%s) failed (%s); falling back to system resolver", host, route, ifname, errstr(last_err))
@@ -457,15 +483,24 @@ class Proxy:
         log.warning("%s %s:%d -> %s(%s) FAILED: %s", via, host, port, route, ifname or "unbound", errstr(last_err))
         raise last_err or OSError("connect failed")
 
-    async def _pipe(self, reader, writer, sibling_reader):
+    async def _pipe(self, reader, writer, last_activity):
+        """Copy reader -> writer until EOF, an error, or both directions have been idle."""
+        idle = self.cfg.relay_idle_timeout
         try:
             while True:
-                data = await asyncio.wait_for(reader.read(65536), self.cfg.relay_idle_timeout)
+                remaining = last_activity[0] + idle - time.monotonic()
+                if remaining <= 0:
+                    break
+                try:
+                    data = await asyncio.wait_for(reader.read(65536), remaining)
+                except asyncio.TimeoutError:
+                    continue  # the other direction may have been active meanwhile
                 if not data:
                     break
+                last_activity[0] = time.monotonic()
                 writer.write(data)
                 await writer.drain()
-        except (ConnectionError, asyncio.IncompleteReadError, OSError, asyncio.TimeoutError):
+        except (ConnectionError, asyncio.IncompleteReadError, OSError):
             pass
         finally:
             try:
@@ -473,17 +508,22 @@ class Proxy:
                     writer.write_eof()
             except Exception:
                 pass
-            try:
-                sibling_reader.feed_eof()
-            except Exception:
-                pass
 
     async def relay(self, r1, w1, r2, w2):
         self.active += 1
+        last_activity = [time.monotonic()]  # shared, so a one-way stream is not idle
+        pipes = [asyncio.create_task(self._pipe(r1, w2, last_activity)),
+                 asyncio.create_task(self._pipe(r2, w1, last_activity))]
         try:
-            await asyncio.gather(self._pipe(r1, w2, r2), self._pipe(r2, w1, r1))
+            # When one direction ends, let the other finish its reply, then free both sockets.
+            _, pending = await asyncio.wait(pipes, return_when=asyncio.FIRST_COMPLETED)
+            if pending:
+                await asyncio.wait(pending, timeout=HALF_CLOSE_GRACE)
         finally:
             self.active -= 1
+            for p in pipes:
+                p.cancel()
+            await asyncio.gather(*pipes, return_exceptions=True)
             for w in (w1, w2):
                 try:
                     w.close()
@@ -672,10 +712,17 @@ def main():
         env_file = args[1]
     load_dotenv(env_file)
 
+    log_file = env("LOG_FILE")
+    # 10-minute files, 6 kept: about the last hour on disk.
+    handler = (logging.handlers.TimedRotatingFileHandler(log_file, when="M", interval=10, backupCount=6)
+               if log_file else logging.StreamHandler())
     logging.basicConfig(level=getattr(logging, env("LOG_LEVEL", "INFO").upper(), logging.INFO),
-                        format="%(asctime)s %(levelname)s %(message)s", datefmt="%H:%M:%S")
+                        format="%(asctime)s %(levelname)s %(message)s", datefmt="%H:%M:%S",
+                        handlers=[handler])
     if sys.platform != "darwin":
         log.warning("IP_BOUND_IF is a macOS socket option; this tool is written for macOS")
+    raise_fd_limit()
+    log.info("open-file limit: %d", resource.getrlimit(resource.RLIMIT_NOFILE)[0])
 
     cfg = Config()
     if not cfg.vpn_rules and not cfg.direct_rules:

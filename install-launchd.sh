@@ -32,8 +32,10 @@ cat > "$PLIST" <<PL
   <key>WorkingDirectory</key><string>$RUNTIME</string>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
-  <key>StandardOutPath</key><string>$RUNTIME/logs/splitproxy.log</string>
-  <key>StandardErrorPath</key><string>$RUNTIME/logs/splitproxy.log</string>
+  <!-- splitproxy rotates LOG_FILE itself (last hour kept); launchd.log only gets startup crashes -->
+  <key>EnvironmentVariables</key><dict><key>LOG_FILE</key><string>$RUNTIME/logs/splitproxy.log</string></dict>
+  <key>StandardOutPath</key><string>$RUNTIME/logs/launchd.log</string>
+  <key>StandardErrorPath</key><string>$RUNTIME/logs/launchd.log</string>
 </dict></plist>
 PL
 # bootout returns before the job is fully gone; bootstrapping too early fails

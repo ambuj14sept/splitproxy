@@ -79,7 +79,8 @@ or `-> direct(en0) 142.x.x.x`.
 macOS does not let launchd run jobs out of `~/Desktop`, `~/Documents` or
 `~/Downloads` (they die with exit 78). The installer therefore copies
 `splitproxy.py` and `.env` to `~/.splitproxy` and runs from there; logs are in
-`~/.splitproxy/logs/splitproxy.log`. Re-run `./install-launchd.sh` (or
+`~/.splitproxy/logs/splitproxy.log` (about the last hour is kept; a crash at
+startup goes to `launchd.log` next to it). Re-run `./install-launchd.sh` (or
 `./setup.sh install`) after editing `.env` to copy the new config and restart.
 
 ## Configuration (.env)
@@ -92,11 +93,12 @@ macOS does not let launchd run jobs out of `~/Desktop`, `~/Documents` or
 | `VPN_IFACE`     | `auto`               | GlobalProtect interface (`utunN`/`gpdN`). Auto re-detected every 5 s. |
 | `DIRECT_IFACE`  | `auto`               | Physical interface (`enN`). |
 | `VPN_DNS`       | auto from `scutil`   | DNS servers for VPN hosts. |
-| `DIRECT_DNS`    | `1.1.1.1,8.8.8.8`    | DNS servers for direct hosts, queried over the physical interface. |
+| `DIRECT_DNS`    | `1.1.1.1,8.8.8.8`    | DNS servers for direct hosts, queried over the physical interface. `auto` uses the servers your Wi-Fi hands out. |
 | `HTTP_LISTEN`   | `127.0.0.1:8080`     | HTTP/HTTPS proxy address. |
 | `SOCKS_LISTEN`  | `127.0.0.1:1080`     | SOCKS5 proxy address. |
 | `LOG_LEVEL`     | `INFO`               | `DEBUG` for handler errors. |
-| `RELAY_IDLE_TIMEOUT` | `300`          | Seconds without data before an idle relay is closed. Lower to reap zombies faster. |
+| `LOG_FILE`      | terminal             | Log file, rotated every 10 minutes with 6 kept (about the last hour). The login item sets it. |
+| `RELAY_IDLE_TIMEOUT` | `300`          | Seconds without data in either direction before a relay is closed. Lower to reap zombies faster. |
 
 Most-specific rule wins (`bitbucket.juspay.net` beats `*.juspay.net`); on a
 tie, VPN wins. Flip `DEFAULT_ROUTE=vpn` and list only the sites you want
