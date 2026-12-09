@@ -10,11 +10,12 @@ never enters the tunnel.
 It works by running a local HTTP/HTTPS + SOCKS5 proxy that pins every
 outbound socket to a specific interface with the macOS `IP_BOUND_IF`
 socket option. That overrides the routing table per connection, so
-GlobalProtect's routes are never modified. DNS is split the same way:
+GlobalProtect's routes are never modified. By default DNS is split the same way:
 VPN hosts resolve via the DNS servers GlobalProtect pushed, direct hosts
-resolve via `DIRECT_DNS` over the physical interface.
+resolve via `DIRECT_DNS` over the physical interface. Set `DNS_MODE=system` to
+let macOS resolve all hostnames using its active DNS configuration.
 
-No dependencies beyond Python 3 (ships with Homebrew / Xcode CLT).
+Build on macOS with a current stable Rust toolchain and the Xcode Command Line Tools. Cargo builds a single native executable. The launch agent runs that executable directly.
 
 ## Install / uninstall (one command)
 
@@ -30,12 +31,16 @@ plist in `~/Library/LaunchAgents`, and the proxy settings of your Wi-Fi network
 service. `uninstall` reverts all three.
 Routes, DNS and GlobalProtect are never modified.
 
+For an existing Python installation, `./install-launchd.sh` builds the Rust release and replaces the login job under the same label and ports. It copies the repo’s `.env` into the runtime directory. Check that it has your desired settings before upgrading. Restarting the job closes its active proxy connections.
+
 ## Manual / try-before-install
 
 ```sh
 cp .env.example .env        # edit VPN_HOSTS etc.
-./splitproxy.py             # foreground; Ctrl-C to stop
+cargo run --release --locked   # foreground; Ctrl-C to stop
 ```
+
+The executable reads `.env` from the working directory. Pass `--env FILE` to select another configuration. Environment variables take precedence.
 
 Then, in another shell, with GlobalProtect connected:
 
@@ -77,8 +82,8 @@ or `-> direct(en0) 142.x.x.x`.
 ./install-launchd.sh uninstall
 ```
 macOS does not let launchd run jobs out of `~/Desktop`, `~/Documents` or
-`~/Downloads` (they die with exit 78). The installer therefore copies
-`splitproxy.py` and `.env` to `~/.splitproxy` and runs from there; logs are in
+`~/Downloads` (they die with exit 78). The installer therefore builds and copies
+`target/release/splitproxy` and `.env` to `~/.splitproxy` and runs from there; logs are in
 `~/.splitproxy/logs/splitproxy.log` (about the last hour is kept; a crash at
 startup goes to `launchd.log` next to it). Re-run `./install-launchd.sh` (or
 `./setup.sh install`) after editing `.env` to copy the new config and restart.
@@ -93,16 +98,37 @@ startup goes to `launchd.log` next to it). Re-run `./install-launchd.sh` (or
 | `VPN_IFACE`     | `auto`               | GlobalProtect interface (`utunN`/`gpdN`). Auto re-detected every 5 s. |
 | `DIRECT_IFACE`  | `auto`               | Physical interface (`enN`). |
 | `VPN_DNS`       | auto from `scutil`   | DNS servers for VPN hosts. |
+| `DNS_MODE`      | `split`              | `system` sends hostname lookups directly to the macOS resolver on both routes. macOS chooses the DNS server and manages caching. TCP connections still use the interface selected by the host rules. `split` uses `DIRECT_DNS` and `VPN_DNS` first. |
 | `DIRECT_DNS`    | `1.1.1.1,8.8.8.8`    | DNS servers for direct hosts, queried over the physical interface. `auto` uses the servers your Wi-Fi hands out. |
 | `HTTP_LISTEN`   | `127.0.0.1:8080`     | HTTP/HTTPS proxy address. |
 | `SOCKS_LISTEN`  | `127.0.0.1:1080`     | SOCKS5 proxy address. |
 | `LOG_LEVEL`     | `INFO`               | `DEBUG` for handler errors. |
 | `LOG_FILE`      | terminal             | Log file, rotated every 10 minutes with 6 kept (about the last hour). The login item sets it. |
+| `CONNECT_TIMEOUT` | `15` | TCP connect timeout in seconds per address. |
+| `REFRESH_SECS` | `5` | Seconds between interface and DNS checks. |
 | `RELAY_IDLE_TIMEOUT` | `300`          | Seconds without data in either direction before a relay is closed. Lower to reap zombies faster. |
 
 Most-specific rule wins (`bitbucket.juspay.net` beats `*.juspay.net`); on a
 tie, VPN wins. Flip `DEFAULT_ROUTE=vpn` and list only the sites you want
 outside the tunnel in `DIRECT_HOSTS` if that's the shorter list.
+
+## Connection recovery and diagnostics
+
+A clean TCP half-close allows the reply to continue for as long as data moves. After a half-close, ten seconds without progress (or the configured idle timeout, if shorter) releases both sockets. Logs give the close reason, duration and byte counts in each direction.
+
+In split DNS mode, concurrent lookups for a hostname share the result on that route. A change to the detected network starts a fresh DNS cache. System DNS mode uses the macOS resolver and its cache directly.
+
+In either mode, new TCP connections use the selected route's current interface. When the required interface is unavailable, clients receive an HTTP 502 or SOCKS failure. After a failed dial the proxy checks for a changed route and can retry connection setup once. An application with an established TCP connection that breaks during a network change must reconnect.
+
+## Development
+
+```sh
+cargo test --locked
+cargo clippy --locked --all-targets -- -D warnings
+cargo fmt --check
+```
+
+The macOS integration test starts a separate proxy on ephemeral loopback ports. It exercises split DNS, HTTP forwarding, CONNECT, SOCKS5, status and PAC.
 
 ## Caveats
 

@@ -20,16 +20,16 @@ warn() { printf '  \033[33m!\033[0m %s\n' "$*"; }
 fail() { printf '  \033[31m✘\033[0m %s\n' "$*"; exit 1; }
 step() { printf '\n\033[1m%s\033[0m\n' "$*"; }
 
-proxy_up() { curl -s -m 2 -o /dev/null "http://$HTTP_LISTEN/status"; }
-vpn_iface() { curl -s -m 2 "http://$HTTP_LISTEN/status" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("vpn_iface") or "")' 2>/dev/null || true; }
+proxy_up() { curl --noproxy '*' -fsS -m 2 -o /dev/null "http://$HTTP_LISTEN/status"; }
+vpn_iface() { curl --noproxy '*' -fsS -m 2 "http://$HTTP_LISTEN/status" | plutil -extract vpn_iface raw -o - - 2>/dev/null || true; }
 
 run_test() {
   step "Routing self-test"
   proxy_up || fail "proxy is not answering on $HTTP_LISTEN"
   local vi; vi="$(vpn_iface)"
-  if [ -n "$vi" ]; then ok "GlobalProtect interface detected: $vi"
+  if [ -n "$vi" ] && [ "$vi" != null ]; then ok "GlobalProtect interface detected: $vi"
   else warn "GlobalProtect interface NOT detected. Connect GlobalProtect for the VPN test to mean anything."; fi
-  local first_vpn; first_vpn="$(printf '%s' "${VPN_HOSTS:-}" | tr ', ' '\n\n' | grep -v '^\*' | grep -v '^\.' | grep -v '/' | head -1)"
+  local first_vpn; first_vpn="$(printf '%s' "${VPN_HOSTS:-}" | tr ', ' '\n\n' | awk '!picked && NF && $0 !~ /^[*.]/ && $0 !~ /\// {print; picked=1}')"
   if [ -n "$first_vpn" ]; then
     code=$(curl -s -m 15 -o /dev/null -w '%{http_code}' -x "http://$HTTP_LISTEN" "https://$first_vpn/" || true)
     [ "$code" != 000 ] && ok "VPN host  $first_vpn -> HTTP $code" || warn "VPN host  $first_vpn -> no response (is GlobalProtect connected?)"
@@ -42,16 +42,19 @@ run_test() {
 case "${1:-}" in
   install)
     step "1/5 Checks"
-    command -v python3 >/dev/null || fail "python3 not found (brew install python)"
-    [ -f .env ] || { cp .env.example .env; warn "created .env from .env.example; edit VPN_HOSTS later if needed"; }
-    ok "python3: $(python3 --version)"; ok "config: $HERE/.env"
+    command -v cargo >/dev/null || fail "Cargo is required to build splitproxy (brew install rust)"
+    [ -f .env ] || { cp .env.example .env; set -a; . ./.env; set +a; warn "created .env from .env.example; edit VPN_HOSTS later if needed"; }
+    ok "$(cargo --version)"; ok "config: $HERE/.env"
     for spec in "HTTP_LISTEN=$HTTP_LISTEN" "SOCKS_LISTEN=${SOCKS_LISTEN:-127.0.0.1:1080}"; do
       var="${spec%%=*}"; port="${spec##*:}"
-      owner="$( (lsof -nP -iTCP:"$port" -sTCP:LISTEN -Fc 2>/dev/null || true) | sed -n 's/^c//p' | head -1)"
-      if [ -n "$owner" ] && [ "$owner" != Python ]; then
-        fail "port $port is in use by '$owner'; change $var in .env to a free port"
+      owner_pid="$(lsof -nP -tiTCP:"$port" -sTCP:LISTEN 2>/dev/null || true)"
+      if [ -n "$owner_pid" ]; then
+        job_pid="$(launchctl print "gui/$(id -u)/$LABEL" 2>/dev/null | awk '$1=="pid" && $2=="=" {print $3}' || true)"
+        [ "$owner_pid" = "$job_pid" ] || fail "port $port is in use by PID $owner_pid; change $var in .env to a free port"
+        ok "port $port belongs to the installed splitproxy job"
+      else
+        ok "port $port free ($var)"
       fi
-      ok "port $port free ($var)"
     done
 
     step "2/5 Install login item (LaunchAgent, auto-restart)"
@@ -86,7 +89,6 @@ case "${1:-}" in
     ./sysproxy.sh off 2>&1 | sed 's/^/  /' || warn "could not change system proxy (not admin, or already off)"
     step "2/3 Remove login item and stop the proxy"
     ./install-launchd.sh uninstall >/dev/null && ok "removed $LABEL" || warn "LaunchAgent was not installed"
-    pkill -f "splitproxy.py" 2>/dev/null && ok "stopped running proxy" || true
     step "3/3 Nothing else was changed"
     echo "  Routes, DNS and GlobalProtect were never modified."
     echo "  If you added HTTP(S)_PROXY exports to your shell rc or a ProxyCommand to ~/.ssh/config, remove those by hand."

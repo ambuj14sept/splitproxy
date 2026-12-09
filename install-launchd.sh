@@ -10,7 +10,6 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 LABEL=com.local.splitproxy
 PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
 RUNTIME="$HOME/.splitproxy"
-PY="$(command -v python3)"
 
 if [ "${1:-}" = uninstall ]; then
   launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
@@ -19,16 +18,23 @@ if [ "${1:-}" = uninstall ]; then
   echo "removed $LABEL and $RUNTIME"; exit 0
 fi
 
+command -v cargo >/dev/null || { echo "Cargo is required to build splitproxy" >&2; exit 1; }
+cargo build --release --locked --manifest-path "$HERE/Cargo.toml" --target-dir "$HERE/target"
 [ -f "$HERE/.env" ] || cp "$HERE/.env.example" "$HERE/.env"
 mkdir -p "$HOME/Library/LaunchAgents" "$RUNTIME/logs"
-cp "$HERE/splitproxy.py" "$HERE/.env" "$RUNTIME/"
+# Rename the completed executable into place while the previous job is still running.
+staged="$(mktemp "$RUNTIME/.splitproxy.XXXXXX")"
+trap 'rm -f "$staged"' EXIT
+install -m 755 "$HERE/target/release/splitproxy" "$staged"
+mv -f "$staged" "$RUNTIME/splitproxy"
+cp "$HERE/.env" "$RUNTIME/.env"
 
 cat > "$PLIST" <<PL
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
   <key>Label</key><string>$LABEL</string>
-  <key>ProgramArguments</key><array><string>$PY</string><string>$RUNTIME/splitproxy.py</string></array>
+  <key>ProgramArguments</key><array><string>$RUNTIME/splitproxy</string><string>--env</string><string>$RUNTIME/.env</string></array>
   <key>WorkingDirectory</key><string>$RUNTIME</string>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
@@ -45,8 +51,5 @@ for _ in $(seq 1 50); do
   launchctl print "gui/$(id -u)/$LABEL" >/dev/null 2>&1 || break
   sleep 0.2
 done
-if ! launchctl bootstrap "gui/$(id -u)" "$PLIST" 2>/dev/null; then
-  # Still loaded: restart it in place so it re-reads the copied .env.
-  launchctl kickstart -k "gui/$(id -u)/$LABEL"
-fi
+launchctl bootstrap "gui/$(id -u)" "$PLIST"
 echo "installed $LABEL (runtime: $RUNTIME, log: $RUNTIME/logs/splitproxy.log)"
