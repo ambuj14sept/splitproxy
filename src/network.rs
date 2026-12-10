@@ -160,6 +160,9 @@ pub struct Network {
     pub updated: Option<String>,
 }
 impl Network {
+    pub fn native_routing(&self, cfg: &Config) -> bool {
+        cfg.native_when_vpn_down && self.updated.is_some() && self.vpn.is_none()
+    }
     pub fn path(&self, r: Route) -> Option<Arc<Path>> {
         match r {
             Route::Direct => self.direct.clone(),
@@ -189,11 +192,14 @@ impl Network {
             .unwrap_or("")
             .trim();
         let blocks = dns_blocks(&dns.unwrap_or_default());
-        let path = |r, pref| {
-            let (name, info) = select(&all, pref, default, r)?;
-            let cname = CString::new(name.as_str()).ok()?;
+        let path = |r, pref| -> Result<Option<Arc<Path>>> {
+            let Some((name, info)) = select(&all, pref, default, r) else {
+                return Ok(None);
+            };
+            let cname = CString::new(name.as_str())?;
             // cname is NUL terminated and lives for the duration of this call.
-            let idx = NonZeroU32::new(unsafe { libc::if_nametoindex(cname.as_ptr()) })?;
+            let idx = NonZeroU32::new(unsafe { libc::if_nametoindex(cname.as_ptr()) })
+                .with_context(|| format!("interface {name} disappeared during refresh"))?;
             let link = Link {
                 name: name.clone(),
                 index: idx,
@@ -203,16 +209,16 @@ impl Network {
             if let Some(old) = self.path(r)
                 && old.link == link
             {
-                return Some(old);
+                return Ok(Some(old));
             }
-            Some(Arc::new(Path {
+            Ok(Some(Arc::new(Path {
                 link,
                 resolver: Resolver::default(),
-            }))
+            })))
         };
         let new = Self {
-            direct: path(Route::Direct, &c.direct_iface),
-            vpn: path(Route::Vpn, &c.vpn_iface),
+            direct: path(Route::Direct, &c.direct_iface)?,
+            vpn: path(Route::Vpn, &c.vpn_iface)?,
             updated: Some(chrono::Local::now().format("%Y-%m-%dT%H:%M:%S").to_string()),
         };
         for r in [Route::Vpn, Route::Direct] {
@@ -290,6 +296,27 @@ impl Path {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn native_mode_requires_a_confirmed_absence_and_stops_when_vpn_returns() {
+        let enabled = Config::parse(&[("VPN_DOWN_MODE".into(), "native".into())].into()).unwrap();
+        let mut net = Network::default();
+        assert!(!net.native_routing(&enabled));
+        net.updated = Some("successful probe".into());
+        assert!(net.native_routing(&enabled));
+        assert!(!net.native_routing(&Config::parse(&Default::default()).unwrap()));
+        net.vpn = Some(Arc::new(Path {
+            link: Link {
+                name: "utun4".into(),
+                index: 1.try_into().unwrap(),
+                addresses: vec![],
+                dns: vec![],
+            },
+            resolver: Resolver::default(),
+        }));
+        assert!(!net.native_routing(&enabled));
+        net.vpn = None;
+        assert!(net.native_routing(&enabled));
+    }
     #[test]
     fn scoped_dns_and_interface_selection() {
         let s = "en0: flags=1<UP,RUNNING>\n inet 192.0.2.1\nen1: flags=1<UP,RUNNING>\n inet 192.0.2.2\nutun1: flags=1<UP,RUNNING>\n inet 10.0.0.1";

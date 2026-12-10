@@ -55,6 +55,7 @@ pub struct Config {
     pub http: String,
     pub socks: String,
     pub vpn_iface: String,
+    pub native_when_vpn_down: bool,
     pub direct_iface: String,
     pub vpn_dns: Vec<String>,
     pub direct_dns: Vec<String>,
@@ -134,6 +135,11 @@ impl Config {
             http: get("HTTP_LISTEN", "127.0.0.1:8080"),
             socks: get("SOCKS_LISTEN", "127.0.0.1:1080"),
             vpn_iface: get("VPN_IFACE", "auto"),
+            native_when_vpn_down: match get("VPN_DOWN_MODE", "split").as_str() {
+                "split" => false,
+                "native" => true,
+                mode => bail!("unknown VPN_DOWN_MODE {mode}; expected split or native"),
+            },
             direct_iface: get("DIRECT_IFACE", "auto"),
             vpn_dns: list("VPN_DNS"),
             system_dns: match get("DNS_MODE", "split").as_str() {

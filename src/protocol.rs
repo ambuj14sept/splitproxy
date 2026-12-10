@@ -31,6 +31,7 @@ fn status(proxy: &Proxy) -> Result<Vec<u8>> {
     let c = &proxy.cfg;
     let names =
         |rules: &[crate::config::Rule]| rules.iter().map(|r| r.text.clone()).collect::<Vec<_>>();
+    let native = net.native_routing(c);
     let vpn_dns = net
         .vpn
         .as_ref()
@@ -39,8 +40,10 @@ fn status(proxy: &Proxy) -> Result<Vec<u8>> {
         .map_or(json!("system resolver"), |d| json!(d));
     Ok(serde_json::to_vec_pretty(&json!({
         "vpn_iface":net.vpn.as_ref().map(|p|&p.link.name),"direct_iface":net.direct.as_ref().map(|p|&p.link.name),
-        "dns_mode":if c.system_dns { "system" } else { "split" },
-        "vpn_dns":vpn_dns,"direct_dns":if c.system_dns {json!("system resolver")} else {json!(net.direct.as_ref().map(|p|p.link.dns.as_slice()).unwrap_or_default())},
+        "routing_mode":if net.updated.is_none() {"unknown"} else if native {"native"} else {"split"},
+        "vpn_down_mode":if c.native_when_vpn_down {"native"} else {"split"},
+        "dns_mode":if native || c.system_dns { "system" } else { "split" },
+        "vpn_dns":vpn_dns,"direct_dns":if native || c.system_dns {json!("system resolver")} else {json!(net.direct.as_ref().map(|p|p.link.dns.as_slice()).unwrap_or_default())},
         "default_route":c.default.to_string(),"vpn_hosts":names(&c.vpn),"direct_hosts":names(&c.direct),"updated":net.updated,
         "http_listen":c.http,"socks_listen":c.socks,"active_connections":proxy.active.load(Ordering::Relaxed)
     }))?)
@@ -166,7 +169,7 @@ pub async fn http(proxy: &Proxy, socket: TcpStream) -> Result<()> {
             .await;
         }
     };
-    let mut upstream = match proxy.connect(host, port, req.method).await {
+    let (mut upstream, route) = match proxy.connect(host, port, req.method).await {
         Ok(s) => s,
         Err(e) => {
             log::warn!("{} {host}:{port} FAILED: {e:#}", req.method);
@@ -208,7 +211,7 @@ pub async fn http(proxy: &Proxy, socket: TcpStream) -> Result<()> {
         upstream.write_all(&head).await?;
     }
     // BufReader can already contain a request body or pipelined tunnel bytes.
-    proxy.relay(client, upstream, host, port).await;
+    proxy.relay(client, upstream, host, port, &route).await;
     Ok(())
 }
 
@@ -248,7 +251,7 @@ async fn socks_request(s: &mut TcpStream) -> Result<(String, u16)> {
 }
 pub async fn socks(proxy: &Proxy, mut client: TcpStream) -> Result<()> {
     let (host, port) = timeout(HANDSHAKE, socks_request(&mut client)).await??;
-    let upstream = match proxy.connect(&host, port, "SOCKS5").await {
+    let (upstream, route) = match proxy.connect(&host, port, "SOCKS5").await {
         Ok(s) => s,
         Err(e) => {
             log::warn!("SOCKS5 {host}:{port} FAILED: {e:#}");
@@ -257,6 +260,6 @@ pub async fn socks(proxy: &Proxy, mut client: TcpStream) -> Result<()> {
         }
     };
     socks_reply(&mut client, 0).await?;
-    proxy.relay(client, upstream, &host, port).await;
+    proxy.relay(client, upstream, &host, port, &route).await;
     Ok(())
 }

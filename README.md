@@ -95,6 +95,7 @@ startup goes to `launchd.log` next to it). Re-run `./install-launchd.sh` (or
 | `VPN_HOSTS`     |                      | Hosts forced through the tunnel. `host`, `*.domain`, or CIDR. |
 | `DIRECT_HOSTS`  |                      | Hosts forced to bypass the tunnel. |
 | `DEFAULT_ROUTE` | `direct`             | Where unmatched hosts go: `direct` or `vpn`. |
+| `VPN_DOWN_MODE` | `split` | Set to `native` to use macOS DNS and routing for all new proxied connections while the detected VPN interface is absent. |
 | `VPN_IFACE`     | `auto`               | GlobalProtect interface (`utunN`/`gpdN`). Auto re-detected every 5 s. |
 | `DIRECT_IFACE`  | `auto`               | Physical interface (`enN`). |
 | `VPN_DNS`       | auto from `scutil`   | DNS servers for VPN hosts. |
@@ -118,7 +119,9 @@ A clean TCP half-close allows the reply to continue for as long as data moves. A
 
 In split DNS mode, concurrent lookups for a hostname share the result on that route. A change to the detected network starts a fresh DNS cache. System DNS mode uses the macOS resolver and its cache directly.
 
-In either mode, new TCP connections use the selected route's current interface. When the required interface is unavailable, clients receive an HTTP 502 or SOCKS failure. After a failed dial the proxy checks for a changed route and can retry connection setup once. An application with an established TCP connection that breaks during a network change must reconnect.
+With `VPN_DOWN_MODE=native`, a successful interface check that finds no usable VPN interface switches all new connections to ordinary macOS routing and DNS, including VPN-listed hosts and the GlobalProtect gateway itself. The next check that detects a VPN interface restores split routing. Established connections keep their original sockets. A failed interface probe retains the last known state. The local `/status` endpoint reports `routing_mode` as `unknown`, `native`, or `split`.
+
+In split routing mode, new TCP connections use the selected route's current interface. When the required interface is unavailable, clients receive an HTTP 502 or SOCKS failure. After a failed dial the proxy checks for a changed route and can retry connection setup once. An application with an established TCP connection that breaks during a network change must reconnect.
 
 ## Development
 

@@ -23,6 +23,47 @@ use tokio::{
     time::{Instant, sleep},
 };
 
+enum DialRoute {
+    Native,
+    Bound(Route, Arc<Path>),
+}
+impl DialRoute {
+    fn label(&self) -> String {
+        match self {
+            Self::Native => "native".into(),
+            Self::Bound(route, path) => format!("{route}({})", path.link.name),
+        }
+    }
+    fn same_path(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Native, Self::Native) => true,
+            (Self::Bound(_, a), Self::Bound(_, b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+    async fn dial(&self, host: &str, port: u16, limit: Duration) -> Result<TcpStream> {
+        match self {
+            Self::Bound(route, path) => path.dial(host, port, *route, limit).await,
+            Self::Native => {
+                let addrs = tokio::time::timeout(
+                    Duration::from_secs(10),
+                    tokio::net::lookup_host((host, port)),
+                )
+                .await
+                .context("system DNS timed out")??;
+                let mut last = anyhow::anyhow!("no addresses for {host}");
+                for addr in addrs {
+                    match tokio::time::timeout(limit, TcpStream::connect(addr)).await {
+                        Ok(Ok(stream)) => return Ok(stream),
+                        Ok(Err(e)) => last = e.into(),
+                        Err(e) => last = e.into(),
+                    }
+                }
+                Err(last).with_context(|| format!("native dial {host}:{port}"))
+            }
+        }
+    }
+}
 struct Proxy {
     cfg: Config,
     network: RwLock<Network>,
@@ -50,36 +91,40 @@ impl Proxy {
         }
         *last = Some(Instant::now());
     }
-    fn path(&self, route: Route) -> Option<Arc<Path>> {
-        self.network.read().unwrap().path(route)
-    }
-    async fn connect(&self, host: &str, port: u16, via: &str) -> Result<TcpStream> {
-        let r = self.cfg.decide(host);
-        if self.path(r).is_none() {
-            self.refresh().await
+    fn route(&self, host: &str) -> Result<DialRoute> {
+        let net = self.network.read().unwrap();
+        if net.native_routing(&self.cfg) {
+            return Ok(DialRoute::Native);
         }
-        let path = self
-            .path(r)
-            .with_context(|| format!("no {r} interface available"))?;
-        let (s, path) = match path.dial(host, port, r, self.cfg.connect_timeout).await {
-            Ok(s) => (s, path),
-            Err(e) => {
+        let route = self.cfg.decide(host);
+        let path = net
+            .path(route)
+            .with_context(|| format!("no {route} interface available"))?;
+        Ok(DialRoute::Bound(route, path))
+    }
+    async fn connect(&self, host: &str, port: u16, via: &str) -> Result<(TcpStream, String)> {
+        let mut route = match self.route(host) {
+            Ok(route) => route,
+            Err(_) => {
                 self.refresh().await;
-                let Some(next) = self.path(r).filter(|p| !Arc::ptr_eq(p, &path)) else {
-                    return Err(e);
-                };
-                (
-                    next.dial(host, port, r, self.cfg.connect_timeout).await?,
-                    next,
-                )
+                self.route(host)?
             }
         };
-        log::info!(
-            "{via} {host}:{port} -> {r}({}) {}",
-            path.link.name,
-            s.peer_addr()?
-        );
-        Ok(s)
+        let stream = match route.dial(host, port, self.cfg.connect_timeout).await {
+            Ok(s) => s,
+            Err(e) => {
+                self.refresh().await;
+                let next = self.route(host)?;
+                if next.same_path(&route) {
+                    return Err(e);
+                }
+                route = next;
+                route.dial(host, port, self.cfg.connect_timeout).await?
+            }
+        };
+        let label = route.label();
+        log::info!("{via} {host}:{port} -> {label} {}", stream.peer_addr()?);
+        Ok((stream, label))
     }
     async fn relay(
         &self,
@@ -87,13 +132,13 @@ impl Proxy {
         upstream: TcpStream,
         host: &str,
         port: u16,
+        route: &str,
     ) {
         self.active.fetch_add(1, Ordering::Relaxed);
         let s = relay::relay(client, upstream, self.cfg.idle).await;
         self.active.fetch_sub(1, Ordering::Relaxed);
         log::info!(
-            "closed {host}:{port} via {}: {}, up={} down={} elapsed={:.2}s",
-            self.cfg.decide(host),
+            "closed {host}:{port} via {route}: {}, up={} down={} elapsed={:.2}s",
             s.reason,
             s.sent,
             s.received,

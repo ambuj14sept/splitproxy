@@ -27,14 +27,14 @@ impl Drop for Service {
     }
 }
 
-fn start(dns: SocketAddr, mode: &str) -> (Service, SocketAddr, SocketAddr) {
+fn start(dns: SocketAddr, mode: &str, extra_config: &str) -> (Service, SocketAddr, SocketAddr) {
     let dir = env::temp_dir().join(format!(
         "splitproxy-test-{}-{}",
         std::process::id(),
         rand::random::<u64>()
     ));
     fs::create_dir(&dir).unwrap();
-    fs::write(dir.join(".env"),format!("DNS_MODE={mode}\nDIRECT_IFACE=lo0\nDIRECT_DNS={dns}\nVPN_IFACE=nonexistent\nVPN_HOSTS=*.corp.invalid\nHTTP_LISTEN=127.0.0.1:0\nSOCKS_LISTEN=127.0.0.1:0\n")).unwrap();
+    fs::write(dir.join(".env"),format!("DNS_MODE={mode}\nDIRECT_IFACE=lo0\nDIRECT_DNS={dns}\nVPN_IFACE=nonexistent\nVPN_HOSTS=*.corp.invalid,127.0.0.1\nHTTP_LISTEN=127.0.0.1:0\nSOCKS_LISTEN=127.0.0.1:0\n{extra_config}")).unwrap();
     let child = Command::new(env!("CARGO_BIN_EXE_splitproxy"))
         .current_dir(&dir)
         .env_clear()
@@ -77,7 +77,7 @@ fn request(addr: SocketAddr, bytes: &[u8]) -> Vec<u8> {
 #[test]
 fn binary_routes_http_connect_and_socks_with_split_dns() {
     let dns = UdpSocket::bind("127.0.0.1:0").unwrap();
-    let (_service, http, socks) = start(dns.local_addr().unwrap(), "split");
+    let (_service, http, socks) = start(dns.local_addr().unwrap(), "split", "");
     let status = request(http, b"GET /status HTTP/1.0\r\n\r\n");
     let (_, body) = std::str::from_utf8(&status)
         .unwrap()
@@ -144,7 +144,7 @@ fn binary_routes_http_connect_and_socks_with_split_dns() {
 #[test]
 fn system_dns_connects_without_contacting_the_configured_udp_server() {
     let dns = UdpSocket::bind("127.0.0.1:0").unwrap();
-    let (_service, http, _) = start(dns.local_addr().unwrap(), "system");
+    let (_service, http, _) = start(dns.local_addr().unwrap(), "system", "");
     let origin = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = origin.local_addr().unwrap().port();
     let response = thread::spawn(move || {
@@ -160,6 +160,45 @@ fn system_dns_connects_without_contacting_the_configured_udp_server() {
         b"HTTP/1.1 200 Connection Established\r\n\r\nnative DNS works"
     );
     response.join().unwrap();
+    dns.set_nonblocking(true).unwrap();
+    assert_eq!(
+        dns.recv(&mut [0; 512]).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[test]
+fn missing_vpn_uses_native_routing_for_both_host_rules() {
+    let dns = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let (_service, http, socks) = start(dns.local_addr().unwrap(), "split", "VPN_DOWN_MODE=native");
+    let status = request(http, b"GET /status HTTP/1.0\r\n\r\n");
+    let (_, body) = std::str::from_utf8(&status)
+        .unwrap()
+        .split_once("\r\n\r\n")
+        .unwrap();
+    let status: serde_json::Value = serde_json::from_str(body).unwrap();
+    assert_eq!(status["routing_mode"], "native");
+    assert_eq!(status["dns_mode"], "system");
+    let origin = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = origin.local_addr().unwrap().port();
+    let replies = thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut s, _) = origin.accept().unwrap();
+            s.write_all(b"ok").unwrap();
+        }
+    });
+    let response = request(
+        http,
+        format!("CONNECT 127.0.0.1:{port} HTTP/1.1\r\n\r\n").as_bytes(),
+    );
+    assert_eq!(response, b"HTTP/1.1 200 Connection Established\r\n\r\nok");
+    let mut handshake = b"\x05\x01\x00\x05\x01\x00\x03\x09localhost".to_vec();
+    handshake.extend(port.to_be_bytes());
+    assert_eq!(
+        request(socks, &handshake),
+        b"\x05\x00\x05\x00\x00\x01\x00\x00\x00\x00\x00\x00ok"
+    );
+    replies.join().unwrap();
     dns.set_nonblocking(true).unwrap();
     assert_eq!(
         dns.recv(&mut [0; 512]).unwrap_err().kind(),
