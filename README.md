@@ -23,6 +23,7 @@ Build on macOS with a current stable Rust toolchain and the Xcode Command Line T
 ./setup.sh install      # login item + keep-alive + system proxy on + self-test
 ./setup.sh status       # what is installed, is the proxy healthy
 ./setup.sh test         # re-run the routing self-test
+./setup.sh diagnose     # explain recent failures using local logs
 ./setup.sh uninstall    # system proxy off, login item removed, proxy stopped
 ```
 
@@ -115,6 +116,21 @@ outside the tunnel in `DIRECT_HOSTS` if that's the shorter list.
 
 ## Connection recovery and diagnostics
 
+For an intermittent failure, run either command while it happens or within the next hour.
+
+```sh
+./setup.sh diagnose
+./setup.sh diagnose bitbucket.juspay.net
+```
+
+The command checks the local proxy and reports the latest example and count for each event type. It works offline, even if the proxy has stopped. The optional hostname filters requests. Network changes, rejected handshakes and GlobalProtect events provide context across all hosts.
+
+* A DNS retry means one resolver failed. A subsequent TCP open shows the connection reached an address. A final DNS failure means the request stopped before TCP.
+* `dns_ms` measures address lookup time, including cache access and fallback. `tcp_ms` covers all TCP attempts on the selected route. The report highlights successful lookups or connections taking at least one second. A TCP open confirms the socket connected. TLS and sign-in happen afterward.
+* GlobalProtect can show a connected tunnel while its device check fails. The report flags a proxy rejection within five seconds before a failed check on the same GlobalProtect thread.
+
+The report reads up to the newest 2 MiB of each current and rotated proxy log and the local GlobalProtect `PanGPS.log` and `PanGPS.log.old` when readable. Only fixed event descriptions and times are taken from GlobalProtect. Proxy examples include hostnames and IPs. Run the command before uninstalling, which deletes the proxy logs.
+
 A clean TCP half-close allows the reply to continue for as long as data moves. After a half-close, ten seconds without progress (or the configured idle timeout, if shorter) releases both sockets. Logs give the close reason, duration and byte counts in each direction.
 
 In split DNS mode, concurrent lookups for a hostname share the result on that route. A change to the detected network starts a fresh DNS cache. System DNS mode uses the macOS resolver and its cache directly.
@@ -122,6 +138,27 @@ In split DNS mode, concurrent lookups for a hostname share the result on that ro
 With `VPN_DOWN_MODE=native`, a successful interface check that finds no usable VPN interface switches all new connections to ordinary macOS routing and DNS, including VPN-listed hosts and the GlobalProtect gateway itself. The next check that detects a VPN interface restores split routing. Established connections keep their original sockets. A failed interface probe retains the last known state. The local `/status` endpoint reports `routing_mode` as `unknown`, `native`, or `split`.
 
 In split routing mode, new TCP connections use the selected route's current interface. When the required interface is unavailable, clients receive an HTTP 502 or SOCKS failure. After a failed dial the proxy checks for a changed route and can retry connection setup once. An application with an established TCP connection that breaks during a network change must reconnect.
+
+### If Codex cannot connect
+
+Open a separate Terminal in this repository. If splitproxy is installed, restart its login service and retry the request. This briefly interrupts active proxy connections and preserves the logs.
+
+```sh
+launchctl kickstart -k "gui/$(id -u)/com.local.splitproxy"
+```
+
+If the restart doesn't help, run `./sysproxy.sh off` to disable the macOS HTTP, HTTPS and SOCKS proxy settings for the network service. This may ask for your Mac password. If you already uninstalled splitproxy and browsing works, skip this step.
+
+Start a fresh Codex session with the proxy variables removed for that process. Select your previous conversation in the session picker.
+
+```sh
+env -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY \
+    -u http_proxy -u https_proxy -u all_proxy codex resume
+```
+
+This uses your Mac's normal network route, including GlobalProtect if connected. If Codex still cannot connect, check basic HTTPS reachability on that route with `curl --noproxy '*' -IsS --max-time 10 https://chatgpt.com/`. An HTTP response confirms the site is reachable. DNS, connection or TLS errors identify where the direct check failed.
+
+Once splitproxy is healthy, `./sysproxy.sh on` restores the macOS proxy settings. Use `./setup.sh install` if you previously uninstalled it.
 
 ## Development
 

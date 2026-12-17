@@ -142,6 +142,67 @@ fn binary_routes_http_connect_and_socks_with_split_dns() {
 }
 
 #[test]
+fn offline_diagnosis_includes_rotated_logs_and_filters_exact_host() {
+    let dir = env::temp_dir().join(format!("splitproxy-logs-{}", rand::random::<u64>()));
+    fs::create_dir(&dir).unwrap();
+    let stamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    fs::write(
+        dir.join("proxy.log.1"),
+        format!(
+            "{stamp} WARN CONNECT git.example:443 FAILED: system DNS timed out\n\
+         {stamp} WARN CONNECT other.git.example:443 FAILED: no vpn interface available\n"
+        ),
+    )
+    .unwrap();
+    fs::write(dir.join("proxy.log"),format!(
+        "malformed line\n{stamp} INFO CONNECT git.example:443 -> vpn(utun1) 127.0.0.1:443 dns_ms=40 tcp_ms=60\n"
+    )).unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_splitproxy"))
+        .current_dir(&dir)
+        .args(["--diagnose", "proxy.log", "git.example"])
+        .output()
+        .unwrap();
+    fs::remove_dir_all(dir).unwrap();
+    assert!(result.status.success());
+    let report = String::from_utf8(result.stdout).unwrap();
+    assert!(report.contains("DNS lookup failed before TCP"));
+    assert!(report.contains("TCP opened over VPN"));
+    assert!(!report.contains("other.git.example"));
+}
+
+#[test]
+fn connect_accepts_ipv6_gateway_with_or_without_brackets() {
+    let dns = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let (_service, http, _) = start(dns.local_addr().unwrap(), "split", "");
+    let origin = TcpListener::bind("[::1]:0").unwrap();
+    let port = origin.local_addr().unwrap().port();
+    let gateway = thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut socket, _) = origin.accept().unwrap();
+            socket.write_all(b"ok").unwrap();
+        }
+    });
+    for host in ["::1", "[::1]"] {
+        let reply = request(
+            http,
+            format!("CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n\r\n").as_bytes(),
+        );
+        assert_eq!(reply, b"HTTP/1.1 200 Connection Established\r\n\r\nok");
+    }
+    gateway.join().unwrap();
+    for invalid in [
+        "CONNECT example.invalid:80:443",
+        "CONNECT ::1:65536",
+        "CONNECT ::1:abc",
+        "CONNECT ::1:+443",
+        "GET http://::1:80/",
+    ] {
+        let reply = request(http, format!("{invalid} HTTP/1.1\r\n\r\n").as_bytes());
+        assert!(reply.starts_with(b"HTTP/1.1 400"), "{invalid}");
+    }
+}
+
+#[test]
 fn system_dns_connects_without_contacting_the_configured_udp_server() {
     let dns = UdpSocket::bind("127.0.0.1:0").unwrap();
     let (_service, http, _) = start(dns.local_addr().unwrap(), "system", "");

@@ -2,12 +2,12 @@ use crate::{
     config::{Config, Route, public_dns},
     dns::Resolver,
 };
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, bail};
 use socket2::SockRef;
 use std::{
     collections::BTreeMap,
     ffi::CString,
-    net::{IpAddr, Ipv4Addr, SocketAddr},
+    net::{Ipv4Addr, SocketAddr},
     num::NonZeroU32,
     sync::Arc,
     time::Duration,
@@ -185,13 +185,19 @@ impl Network {
         if all.is_empty() {
             bail!("empty ifconfig result")
         }
-        let route = route.unwrap_or_default();
+        let route = route.unwrap_or_else(|e| {
+            log::warn!("default route probe failed: {e:#}");
+            String::new()
+        });
         let default = route
             .lines()
             .find_map(|s| s.trim().strip_prefix("interface:"))
             .unwrap_or("")
             .trim();
-        let blocks = dns_blocks(&dns.unwrap_or_default());
+        let blocks = dns_blocks(&dns.unwrap_or_else(|e| {
+            log::warn!("DNS configuration probe failed: {e:#}");
+            String::new()
+        }));
         let path = |r, pref| -> Result<Option<Arc<Path>>> {
             let Some((name, info)) = select(&all, pref, default, r) else {
                 return Ok(None);
@@ -263,33 +269,14 @@ pub fn bind(sock: SockRef<'_>, idx: NonZeroU32, v6: bool) -> std::io::Result<()>
     }
 }
 impl Path {
-    pub async fn dial(
-        &self,
-        host: &str,
-        port: u16,
-        route: Route,
-        limit: Duration,
-    ) -> Result<TcpStream> {
-        let ips = self.resolver.resolve(host, route, &self.link).await?;
-        let mut last = anyhow!("no addresses");
-        for ip in ips {
-            let result = async {
-                let socket = match ip {
-                    IpAddr::V4(_) => TcpSocket::new_v4()?,
-                    IpAddr::V6(_) => TcpSocket::new_v6()?,
-                };
-                bind(SockRef::from(&socket), self.link.index, ip.is_ipv6())?;
-                Ok::<_, anyhow::Error>(
-                    timeout(limit, socket.connect(SocketAddr::new(ip, port))).await??,
-                )
-            }
-            .await;
-            match result {
-                Ok(s) => return Ok(s),
-                Err(e) => last = e,
-            }
-        }
-        Err(last).with_context(|| format!("dial {host}:{port} via {route}({})", self.link.name))
+    pub async fn connect(&self, addr: SocketAddr, limit: Duration) -> Result<TcpStream> {
+        let socket = match addr {
+            SocketAddr::V4(_) => TcpSocket::new_v4()?,
+            SocketAddr::V6(_) => TcpSocket::new_v6()?,
+        };
+        bind(SockRef::from(&socket), self.link.index, addr.is_ipv6())
+            .context("bind TCP interface")?;
+        Ok(timeout(limit, socket.connect(addr)).await??)
     }
 }
 

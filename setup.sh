@@ -4,6 +4,7 @@
 #   ./setup.sh uninstall   undo all of the above
 #   ./setup.sh status      show what is installed and whether the proxy is healthy
 #   ./setup.sh test        run the routing self-test against a running proxy
+#   ./setup.sh diagnose [host]   explain recent failures from local logs
 set -euo pipefail
 trap 'printf "  \033[31m✘\033[0m setup.sh failed at line %s: %s\n" "$LINENO" "$BASH_COMMAND" >&2' ERR
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -105,5 +106,20 @@ case "${1:-}" in
 
   test) run_test ;;
 
-  *) sed -n '2,6p' "$0"; exit 1 ;;
+  diagnose)
+    [ "$#" -le 2 ] || fail "usage: ./setup.sh diagnose [host]"
+    step "Local proxy"
+    if proxy_up; then ok "responding on $HTTP_LISTEN"
+    else warn "proxy unreachable on $HTTP_LISTEN; applications using it may be offline"; fi
+    # A freshly built diagnostic command can inspect an older or stopped proxy.
+    diagnostic="$RUNTIME/splitproxy"
+    if [ -x target/release/splitproxy ] && [ target/release/splitproxy -nt "$diagnostic" ]; then
+      diagnostic=target/release/splitproxy
+    fi
+    [ -x "$diagnostic" ] || fail "splitproxy is missing. Build it with cargo build --release --locked"
+    shift
+    "$diagnostic" --diagnose "$LOG" "$@"
+    ;;
+
+  *) sed -n '2,7p' "$0"; exit 1 ;;
 esac

@@ -10,6 +10,14 @@ use std::{
 };
 
 const PERIOD: Duration = Duration::from_secs(600);
+pub const BACKUPS: usize = 6;
+
+pub fn backup(path: &Path, n: usize) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(format!(".{n}"));
+    name.into()
+}
+
 struct FileLog {
     path: PathBuf,
     file: File,
@@ -25,20 +33,15 @@ impl FileLog {
             period_start,
         })
     }
-    fn backup(&self, n: usize) -> PathBuf {
-        let mut name = self.path.as_os_str().to_owned();
-        name.push(format!(".{n}"));
-        name.into()
-    }
     fn write(&mut self, line: &str) -> io::Result<()> {
         if self.period_start.elapsed().unwrap_or_default() >= PERIOD {
-            for n in (1..6).rev() {
-                match fs::rename(self.backup(n), self.backup(n + 1)) {
+            for n in (1..BACKUPS).rev() {
+                match fs::rename(backup(&self.path, n), backup(&self.path, n + 1)) {
                     Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                     result => result?,
                 }
             }
-            fs::rename(&self.path, self.backup(1))?;
+            fs::rename(&self.path, backup(&self.path, 1))?;
             *self = Self::open(&self.path)?;
         }
         self.file.write_all(line.as_bytes())

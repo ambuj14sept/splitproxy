@@ -84,23 +84,21 @@ impl Resolver {
     }
 }
 async fn lookup(host: &str, route: Route, link: &Link) -> Result<(Vec<IpAddr>, u32)> {
-    let mut last = None;
-    for server in &link.dns {
-        match timeout(Duration::from_secs(1), udp_query(host, server, link)).await {
+    for (index, server) in link.dns.iter().enumerate() {
+        let error = match timeout(Duration::from_secs(1), udp_query(host, server, link)).await {
             Ok(Ok(answer)) => return Ok(answer),
-            Ok(Err(e)) => last = Some(e.context(format!("DNS server {server}"))),
-            Err(_) => {
-                last = Some(anyhow!(
-                    "DNS server {server}: no completed UDP lookup within 1s"
-                ))
-            }
-        }
-    }
-    if let Some(e) = last {
+            Ok(Err(e)) => e,
+            Err(_) => anyhow!("no completed UDP lookup within 1s"),
+        };
+        let next = if index + 1 == link.dns.len() {
+            "falling back to system resolver"
+        } else {
+            "trying next DNS server"
+        };
         log::warn!(
-            "dns {host} via {route}({}) failed ({e:#}); falling back to system resolver",
+            "dns {host} via {route}({}) failed (DNS server {server}: {error:#}); {next}",
             link.name
-        )
+        );
     }
     Ok((system_lookup(host).await?, 60))
 }

@@ -68,7 +68,8 @@ async fn local(proxy: &Proxy, w: &mut (impl AsyncWrite + Unpin), target: &str) -
     }
 }
 
-fn authority(text: &str, default: u16) -> Result<(&str, u16)> {
+fn authority(text: &str, tunnel: bool) -> Result<(&str, u16)> {
+    let default = if tunnel { 443 } else { 80 };
     let (host, port) = if let Some(rest) = text.strip_prefix('[') {
         let (host, tail) = rest.split_once(']').context("invalid IPv6 literal")?;
         host.parse::<Ipv6Addr>()?;
@@ -80,11 +81,17 @@ fn authority(text: &str, default: u16) -> Result<(&str, u16)> {
                 Some(tail.strip_prefix(':').context("invalid authority")?)
             },
         )
-    } else {
-        match text.split_once(':') {
-            Some((h, p)) => (h, Some(p)),
-            None => (text, None),
+    } else if let Some((host, port)) = text.rsplit_once(':') {
+        // GlobalProtect can send CONNECT with an unbracketed IPv6 gateway.
+        // Only accept that form with a valid IPv6 address and explicit port.
+        if host.contains(':') {
+            ensure!(tunnel, "IPv6 in HTTP URLs requires brackets");
+            host.parse::<Ipv6Addr>()?;
+            ensure!(port.bytes().all(|b| b.is_ascii_digit()), "invalid port");
         }
+        (host, Some(port))
+    } else {
+        (text, None)
     };
     ensure!(
         !host.is_empty()
@@ -133,7 +140,8 @@ pub async fn http(proxy: &Proxy, socket: TcpStream) -> Result<()> {
     let mut headers = [httparse::EMPTY_HEADER; 256];
     let req = match Request::parse(&buf, &mut headers) {
         Ok(r) => r,
-        Err(_) => {
+        Err(e) => {
+            log::warn!("HTTP 400 rejected request: {e:#}");
             return http_reply(
                 &mut client,
                 "400 Bad Request",
@@ -144,8 +152,8 @@ pub async fn http(proxy: &Proxy, socket: TcpStream) -> Result<()> {
         }
     };
     let tunnel = req.method.eq_ignore_ascii_case("CONNECT");
-    let (dest, path, default) = if tunnel {
-        (req.target, "", 443)
+    let (dest, path) = if tunnel {
+        (req.target, "")
     } else if req
         .target
         .get(..7)
@@ -153,13 +161,22 @@ pub async fn http(proxy: &Proxy, socket: TcpStream) -> Result<()> {
     {
         let rest = &req.target[7..];
         let end = rest.find(['/', '?']).unwrap_or(rest.len());
-        (&rest[..end], &rest[end..], 80)
+        (&rest[..end], &rest[end..])
     } else {
         return local(proxy, &mut client, req.target).await;
     };
-    let (host, port) = match authority(dest, default) {
+    let (host, port) = match authority(dest, tunnel) {
         Ok(v) => v,
-        Err(_) => {
+        Err(e) => {
+            // The raw target may contain credentials or a query string.
+            let kind = if dest.starts_with('[') {
+                "bracketed IPv6"
+            } else if dest.matches(':').count() > 1 {
+                "multiple colons without brackets"
+            } else {
+                "host or port"
+            };
+            log::warn!("HTTP 400 rejected destination ({kind}): {e:#}");
             return http_reply(
                 &mut client,
                 "400 Bad Request",
@@ -247,10 +264,15 @@ async fn socks_request(s: &mut TcpStream) -> Result<(String, u16)> {
             bail!("unsupported SOCKS address type")
         }
     };
+    ensure!(!host.chars().any(char::is_control), "invalid SOCKS5 host");
     Ok((host, s.read_u16().await?))
 }
 pub async fn socks(proxy: &Proxy, mut client: TcpStream) -> Result<()> {
-    let (host, port) = timeout(HANDSHAKE, socks_request(&mut client)).await??;
+    let (host, port) = timeout(HANDSHAKE, socks_request(&mut client))
+        .await
+        .context("SOCKS5 handshake timed out")
+        .and_then(|result| result)
+        .inspect_err(|e| log::warn!("SOCKS5 handshake failed: {e:#}"))?;
     let (upstream, route) = match proxy.connect(&host, port, "SOCKS5").await {
         Ok(s) => s,
         Err(e) => {

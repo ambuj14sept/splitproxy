@@ -1,4 +1,5 @@
 mod config;
+mod diagnose;
 mod dns;
 mod logging;
 mod network;
@@ -10,6 +11,7 @@ use config::{Config, Route};
 use network::{Network, Path};
 use std::{
     env,
+    net::SocketAddr,
     path::PathBuf,
     sync::{
         Arc, RwLock,
@@ -20,7 +22,7 @@ use std::{
 use tokio::{
     net::{TcpListener, TcpStream},
     sync::Mutex,
-    time::{Instant, sleep},
+    time::{Instant, sleep, timeout},
 };
 
 enum DialRoute {
@@ -41,27 +43,52 @@ impl DialRoute {
             _ => false,
         }
     }
-    async fn dial(&self, host: &str, port: u16, limit: Duration) -> Result<TcpStream> {
+    async fn resolve(&self, host: &str, port: u16) -> Result<Vec<SocketAddr>> {
         match self {
-            Self::Bound(route, path) => path.dial(host, port, *route, limit).await,
+            Self::Bound(route, path) => {
+                let ips = path.resolver.resolve(host, *route, &path.link).await?;
+                Ok(ips
+                    .into_iter()
+                    .map(|ip| SocketAddr::new(ip, port))
+                    .collect())
+            }
             Self::Native => {
-                let addrs = tokio::time::timeout(
+                let addrs = timeout(
                     Duration::from_secs(10),
                     tokio::net::lookup_host((host, port)),
                 )
                 .await
                 .context("system DNS timed out")??;
-                let mut last = anyhow::anyhow!("no addresses for {host}");
-                for addr in addrs {
-                    match tokio::time::timeout(limit, TcpStream::connect(addr)).await {
-                        Ok(Ok(stream)) => return Ok(stream),
-                        Ok(Err(e)) => last = e.into(),
-                        Err(e) => last = e.into(),
-                    }
-                }
-                Err(last).with_context(|| format!("native dial {host}:{port}"))
+                Ok(addrs.collect())
             }
         }
+    }
+    async fn connect_addr(&self, addr: SocketAddr, limit: Duration) -> Result<TcpStream> {
+        match self {
+            Self::Bound(_, path) => path.connect(addr, limit).await,
+            Self::Native => Ok(timeout(limit, TcpStream::connect(addr)).await??),
+        }
+    }
+    async fn dial(&self, host: &str, port: u16, limit: Duration) -> Result<(TcpStream, String)> {
+        let start = Instant::now();
+        let label = self.label();
+        let addrs = self
+            .resolve(host, port)
+            .await
+            .with_context(|| format!("DNS via {label} after {}ms", start.elapsed().as_millis()))?;
+        let dns_ms = start.elapsed().as_millis();
+        let tcp_start = Instant::now();
+        let mut last = anyhow::anyhow!("DNS via {label} returned no addresses");
+        for (index, addr) in addrs.into_iter().enumerate() {
+            let result = self.connect_addr(addr, limit).await;
+            let tcp_ms = tcp_start.elapsed().as_millis();
+            let timing = format!("dns_ms={dns_ms} tcp_ms={tcp_ms} attempts={}", index + 1);
+            match result {
+                Ok(stream) => return Ok((stream, timing)),
+                Err(e) => last = e.context(format!("TCP via {label} to {addr} {timing}")),
+            }
+        }
+        Err(last)
     }
 }
 struct Proxy {
@@ -110,7 +137,7 @@ impl Proxy {
                 self.route(host)?
             }
         };
-        let stream = match route.dial(host, port, self.cfg.connect_timeout).await {
+        let (stream, timing) = match route.dial(host, port, self.cfg.connect_timeout).await {
             Ok(s) => s,
             Err(e) => {
                 self.refresh().await;
@@ -118,12 +145,19 @@ impl Proxy {
                 if next.same_path(&route) {
                     return Err(e);
                 }
+                log::warn!(
+                    "{via} {host}:{port} retry via {} after route change, first failure {e:#}",
+                    next.label()
+                );
                 route = next;
                 route.dial(host, port, self.cfg.connect_timeout).await?
             }
         };
         let label = route.label();
-        log::info!("{via} {host}:{port} -> {label} {}", stream.peer_addr()?);
+        log::info!(
+            "{via} {host}:{port} -> {label} {} {timing}",
+            stream.peer_addr()?
+        );
         Ok((stream, label))
     }
     async fn relay(
@@ -221,7 +255,15 @@ async fn main() -> Result<()> {
     let path = match args.as_slice() {
         [] => PathBuf::from(".env"),
         [flag, path] if flag == "-e" || flag == "--env" => PathBuf::from(path),
-        _ => bail!("usage: splitproxy [--env FILE]"),
+        [flag, path, rest @ ..] if flag == "--diagnose" && rest.len() <= 1 => {
+            let host = rest
+                .first()
+                .map(|s| s.to_str().context("invalid hostname"))
+                .transpose()?;
+            diagnose::run(path.as_ref(), host);
+            return Ok(());
+        }
+        _ => bail!("usage: splitproxy [--env FILE] or splitproxy --diagnose LOG [HOST]"),
     };
     if !cfg!(target_os = "macos") {
         bail!("splitproxy requires macOS for per-interface routing")
